@@ -1,7 +1,8 @@
 //! Local edition settings commands, the Rust half of
 //! `src/edition-local/settings-api.ts`: `get_local_settings`,
 //! `save_local_settings`, `local_model_status`, `download_local_model` (plus
-//! `cancel_local_model_download`) and the `local-model-progress` event.
+//! `cancel_local_model_download` and `remove_local_model`) and the
+//! `local-model-progress` event.
 //!
 //! Built only without the `cloud` feature. The validation and the shapes are
 //! in `clipy_local_edition::settings`, tested there; this file is the I/O:
@@ -108,6 +109,14 @@ pub fn cancel_local_model_download(model: LocalModelId) {
     downloads::cancel(model);
 }
 
+/// Deletes a downloaded model's folder to free its disk space (command 6 of
+/// the contract). Rejects, deleting nothing, while the model is downloading
+/// or a transcription is using it. A model that is not there is not an error.
+#[tauri::command]
+pub fn remove_local_model(model: LocalModelId) -> Result<(), String> {
+    downloads::remove(model)
+}
+
 /// Model downloads on Windows, through `clipy_local_stt::download_model`.
 #[cfg(target_os = "windows")]
 mod downloads {
@@ -147,6 +156,18 @@ mod downloads {
         if let Some(job) = JOBS.lock().get(&model) {
             job.cancel.cancel();
         }
+    }
+
+    /// The stt crate also refuses while a download of another process (the
+    /// CLI) is staging the model or a transcription here is using it.
+    pub(super) fn remove(model: LocalModelId) -> Result<(), String> {
+        if running(model) {
+            return Err(format!(
+                "The \"{}\" model is downloading, so it cannot be removed right now.",
+                model.label()
+            ));
+        }
+        clipy_local_stt::remove_model(model.to_stt(), None).map_err(|error| error.to_string())
     }
 
     /// Start the download, or join the one already running for `model`.
@@ -257,6 +278,13 @@ mod downloads {
     }
 
     pub(super) fn cancel(_model: LocalModelId) {}
+
+    pub(super) fn remove(_model: LocalModelId) -> Result<(), String> {
+        Err(
+            "This Mac transcribes on the device with Apple Speech, so there is no model to remove."
+                .into(),
+        )
+    }
 
     pub(super) async fn download(_app: AppHandle, _model: LocalModelId) -> Result<(), String> {
         Err("This Mac transcribes on the device with Apple Speech, so there is no model to download.".into())

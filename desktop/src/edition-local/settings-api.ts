@@ -59,6 +59,15 @@
  *    `download_local_model` call rejects with "The download was cancelled."
  *    A no-op when nothing is downloading (and always on macOS).
  *
+ * 6. `remove_local_model` with `{ model: LocalModelId }` -> `void`
+ *
+ *    Deletes the model's folder to free its disk space; afterwards
+ *    `local_model_status` reports it as not installed and
+ *    `download_local_model` fetches it again. Rejects with a message, and
+ *    deletes nothing, while the model is downloading or a transcription is
+ *    using it. Resolves when the model was not there. Rejects on macOS,
+ *    which has no models.
+ *
  * The model key is stored together with the preset and URL it was saved for
  * and is only used for that pair: a save that changes either with `keep`
  * drops it, so `hasApiKey` reads false until a key is set again.
@@ -205,6 +214,10 @@ export function downloadLocalModel(model: LocalModelId): Promise<void> {
 
 export function cancelLocalModelDownload(model: LocalModelId): Promise<void> {
   return invoke<void>("cancel_local_model_download", { model });
+}
+
+export function removeLocalModel(model: LocalModelId): Promise<void> {
+  return invoke<void>("remove_local_model", { model });
 }
 
 export function onLocalModelProgress(handler: (progress: LocalModelProgressDto) => void): Promise<UnlistenFn> {

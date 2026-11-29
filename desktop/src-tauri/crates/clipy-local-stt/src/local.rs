@@ -22,7 +22,7 @@ use crate::chunking::{
 };
 use crate::engine::{PieceAnswer, Recognizer};
 use crate::error::{Result, SttError};
-use crate::models::{model_status, LocalModelId};
+use crate::models::{model_status, LocalModelId, ModelInUse};
 use crate::{CancelToken, Gap, Transcript};
 
 /// Whether this build carries the sherpa-onnx engine (the `local` feature).
@@ -67,6 +67,10 @@ pub fn transcribe_local(
     progress: &mut dyn FnMut(f64),
     cancel: &CancelToken,
 ) -> Result<Transcript> {
+    // Registered before the status check, so `remove_model` either sees this
+    // transcription and refuses, or has already finished and the check below
+    // reports the model as not installed.
+    let _in_use = ModelInUse::new(model.spec().id);
     let status = model_status(model, model_dir);
     if !status.installed {
         let spec = model.spec();

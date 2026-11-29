@@ -11,6 +11,7 @@ import {
   downloadLocalModel,
   getLocalSettings,
   localModelStatus,
+  removeLocalModel,
   onLocalModelProgress,
   saveLocalSettings,
   type KeyUpdate,
@@ -321,23 +322,32 @@ function ModelProviderSection({
 function ModelDownload({
   status,
   progress,
+  removing,
   onDownload,
+  onRemove,
   locale,
   t,
 }: {
   status: LocalModelStatusDto | undefined;
   progress: LocalModelProgressDto | null;
+  removing: boolean;
   onDownload: () => void;
+  onRemove: () => void;
   locale: Locale;
   t: DesktopT;
 }) {
   if (!status) return null;
   if (status.installed) {
     return (
-      <p className="flex items-center gap-1.5 text-[13px] text-ink-secondary">
-        <Icon name="check" size={14} className="shrink-0 text-status-ok" />
-        {t("local.preferences.download.installed", { device: deviceName })}
-      </p>
+      <div className="flex items-center gap-2">
+        <p className="flex min-w-0 flex-1 items-center gap-1.5 text-[13px] text-ink-secondary">
+          <Icon name="check" size={14} className="shrink-0 text-status-ok" />
+          {t("local.preferences.download.installed", { device: deviceName })}
+        </p>
+        <button type="button" className={SMALL_BUTTON} disabled={removing} onClick={onRemove}>
+          {removing ? "Removing…" : `Remove (${formatBytes(locale, status.sizeBytes)})`}
+        </button>
+      </div>
     );
   }
   const running = status.downloading || progress?.stage === "downloading" || progress?.stage === "verifying";
@@ -394,6 +404,7 @@ function TranscriptionSection({
   const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
   const [models, setModels] = useState<LocalModelStatusDto[]>([]);
   const [progress, setProgress] = useState<LocalModelProgressDto | null>(null);
+  const [removing, setRemoving] = useState<LocalModelId | null>(null);
   const option = TRANSCRIPTION_OPTIONS.find((o) => o.value === choice) ?? TRANSCRIPTION_OPTIONS[0];
   const optionLabel = transcriptionLabel(option, t);
   const { kind, localModel } = splitChoice(choice);
@@ -468,6 +479,18 @@ function TranscriptionSection({
       });
   };
 
+  const remove = (id: LocalModelId) => {
+    setMessage(null);
+    setRemoving(id);
+    removeLocalModel(id)
+      .then(() => setProgress(null))
+      .catch((err) => setMessage({ tone: "error", text: String(err) }))
+      .finally(() => {
+        setRemoving(null);
+        refreshModels();
+      });
+  };
+
   if (!isWindows) {
     return (
       <SettingRow
@@ -496,7 +519,9 @@ function TranscriptionSection({
           <ModelDownload
             status={models.find((m) => m.id === localModel)}
             progress={progress?.model === localModel ? progress : null}
+            removing={removing === localModel}
             onDownload={() => download(localModel)}
+            onRemove={() => remove(localModel)}
             locale={locale}
             t={t}
           />

@@ -16,6 +16,14 @@ pub enum SttError {
     #[error("Cancelled")]
     Cancelled,
 
+    /// A model cannot be removed right now: it is being downloaded or a
+    /// transcription is using it. Nothing was deleted.
+    #[error("The \"{label}\" model is {reason}, so it cannot be removed right now.")]
+    ModelBusy {
+        label: &'static str,
+        reason: &'static str,
+    },
+
     #[error("Checksum mismatch for {0}: the download is corrupt or was changed. Nothing was installed; try again.")]
     Checksum(String),
 

@@ -12,6 +12,7 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
@@ -315,6 +316,90 @@ pub(crate) fn download_spec(
             }
         }
     }
+}
+
+/// Models a transcription in this process is using right now, one entry per
+/// running transcription.
+static IN_USE: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+fn in_use() -> MutexGuard<'static, Vec<&'static str>> {
+    IN_USE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Held for as long as a transcription uses a model, so `remove_model` leaves
+/// that model alone.
+pub(crate) struct ModelInUse(&'static str);
+
+impl ModelInUse {
+    pub(crate) fn new(id: &'static str) -> Self {
+        in_use().push(id);
+        ModelInUse(id)
+    }
+}
+
+impl Drop for ModelInUse {
+    fn drop(&mut self) {
+        let mut list = in_use();
+        if let Some(at) = list.iter().position(|id| *id == self.0) {
+            list.remove(at);
+        }
+    }
+}
+
+/// Delete an installed model's folder under `root` (the default model dir when
+/// `None`) and free its disk space. Afterwards [`model_status`] reports it as
+/// not installed and [`download_model`] fetches it again.
+///
+/// Refuses with [`SttError::ModelBusy`], deleting nothing, while the model is
+/// being downloaded (by this process or another, such as the CLI) or a
+/// transcription in this process is using it. Removing a model that is not
+/// there is not an error.
+pub fn remove_model(model: LocalModelId, root: Option<&Path>) -> Result<()> {
+    remove_spec(model.spec(), root)
+}
+
+pub(crate) fn remove_spec(spec: &LocalModel, root: Option<&Path>) -> Result<()> {
+    let status = spec_status(spec, root);
+    let models_root = status
+        .dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    if download_in_progress(spec.id, &models_root) {
+        return Err(SttError::ModelBusy {
+            label: spec.label,
+            reason: "downloading",
+        });
+    }
+    // Held while deleting: a transcription that starts meanwhile waits to
+    // register, then finds the model gone and reports it as not installed.
+    let busy = in_use();
+    if busy.contains(&spec.id) {
+        return Err(SttError::ModelBusy {
+            label: spec.label,
+            reason: "in use",
+        });
+    }
+    if status.dir.exists() {
+        fs::remove_dir_all(&status.dir)?;
+    }
+    drop(busy);
+    Ok(())
+}
+
+/// Whether a live process is staging a download of `id` under `root`. A
+/// staging folder whose process is gone was abandoned, not downloading.
+fn download_in_progress(id: &str, root: &Path) -> bool {
+    let prefix = format!(".{id}.partial-");
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_string();
+        name.starts_with(&prefix) && stage_pid(&name).is_some_and(process_alive)
+    })
 }
 
 fn download_client() -> Result<reqwest::blocking::Client> {
@@ -946,5 +1031,147 @@ mod tests {
         assert!(model_status(LocalModelId::EnglishFast, Some(root.path())).installed);
         fs::remove_file(dir.join("tokens.txt")).unwrap();
         assert!(!model_status(LocalModelId::EnglishFast, Some(root.path())).installed);
+    }
+
+    /// A model folder in the state `download_model` leaves it: marker and files.
+    fn install(spec: &LocalModel, root: &Path) -> PathBuf {
+        let dir = root.join(spec.id);
+        fs::create_dir_all(&dir).unwrap();
+        for (_, path) in spec_file_paths(spec, &dir) {
+            fs::write(path, b"x").unwrap();
+        }
+        let marker = serde_json::json!({ "model": spec.id, "version": spec.version });
+        fs::write(dir.join(MARKER), marker.to_string()).unwrap();
+        dir
+    }
+
+    /// A pid no process has, so a staging folder named for it was abandoned.
+    const DEAD_PID: u32 = 4_294_967_000;
+
+    #[test]
+    fn remove_deletes_the_model_folder_and_only_that_one() {
+        let root = tempfile::tempdir().unwrap();
+        let english = install(LocalModelId::EnglishFast.spec(), root.path());
+        let multilingual = install(LocalModelId::Multilingual.spec(), root.path());
+        assert!(model_status(LocalModelId::EnglishFast, Some(root.path())).installed);
+
+        remove_model(LocalModelId::EnglishFast, Some(root.path())).unwrap();
+
+        assert!(!english.exists());
+        assert!(!model_status(LocalModelId::EnglishFast, Some(root.path())).installed);
+        assert!(multilingual.is_dir());
+        assert!(model_status(LocalModelId::Multilingual, Some(root.path())).installed);
+    }
+
+    #[test]
+    fn remove_of_a_model_that_is_not_there_is_not_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        remove_model(LocalModelId::EnglishFast, Some(root.path())).unwrap();
+        let missing = root.path().join("never-created");
+        remove_model(LocalModelId::EnglishFast, Some(&missing)).unwrap();
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn remove_clears_a_folder_that_is_not_a_complete_model() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("english-fast");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("tokens.txt"), b"x").unwrap();
+        remove_model(LocalModelId::EnglishFast, Some(root.path())).unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn remove_leaves_everything_else_in_the_models_folder() {
+        let root = tempfile::tempdir().unwrap();
+        install(LocalModelId::EnglishFast.spec(), root.path());
+        fs::write(root.path().join("notes.txt"), b"keep").unwrap();
+        fs::create_dir_all(root.path().join(".multilingual.partial-1-ab")).unwrap();
+        remove_model(LocalModelId::EnglishFast, Some(root.path())).unwrap();
+        assert_eq!(fs::read(root.path().join("notes.txt")).unwrap(), b"keep");
+        assert!(root.path().join(".multilingual.partial-1-ab").is_dir());
+    }
+
+    #[test]
+    fn remove_refuses_while_this_process_is_downloading_the_model() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = install(LocalModelId::EnglishFast.spec(), root.path());
+        let stage = root
+            .path()
+            .join(format!(".english-fast.partial-{}-ab12", std::process::id()));
+        fs::create_dir_all(&stage).unwrap();
+
+        let err = remove_model(LocalModelId::EnglishFast, Some(root.path())).unwrap_err();
+
+        assert!(matches!(
+            err,
+            SttError::ModelBusy {
+                reason: "downloading",
+                ..
+            }
+        ));
+        assert!(err.to_string().contains("cannot be removed right now"));
+        assert!(dir.is_dir());
+        assert!(stage.is_dir());
+    }
+
+    #[test]
+    fn remove_ignores_a_download_of_another_model_or_an_abandoned_one() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = install(LocalModelId::EnglishFast.spec(), root.path());
+        // Another model is downloading, and this model's own staging folder
+        // belongs to a process that is gone.
+        fs::create_dir_all(
+            root.path()
+                .join(format!(".multilingual.partial-{}-ab12", std::process::id())),
+        )
+        .unwrap();
+        fs::create_dir_all(
+            root.path()
+                .join(format!(".english-fast.partial-{DEAD_PID}-ab12")),
+        )
+        .unwrap();
+
+        remove_model(LocalModelId::EnglishFast, Some(root.path())).unwrap();
+
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn remove_refuses_while_a_transcription_uses_the_model() {
+        let root = tempfile::tempdir().unwrap();
+        let spec = plain_spec("http://unused.invalid/w".into(), b"x", 1, None);
+        let dir = install(spec, root.path());
+
+        let in_use = ModelInUse::new(spec.id);
+        let err = remove_spec(spec, Some(root.path())).unwrap_err();
+        assert!(matches!(
+            err,
+            SttError::ModelBusy {
+                reason: "in use",
+                ..
+            }
+        ));
+        assert!(dir.is_dir());
+
+        drop(in_use);
+        remove_spec(spec, Some(root.path())).unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn two_transcriptions_hold_the_model_until_both_are_done() {
+        let root = tempfile::tempdir().unwrap();
+        let spec = plain_spec("http://unused.invalid/w".into(), b"y", 1, None);
+        let dir = install(spec, root.path());
+
+        let first = ModelInUse::new(spec.id);
+        let second = ModelInUse::new(spec.id);
+        drop(first);
+        assert!(remove_spec(spec, Some(root.path())).is_err());
+        drop(second);
+        remove_spec(spec, Some(root.path())).unwrap();
+        assert!(!dir.exists());
     }
 }
